@@ -3507,6 +3507,7 @@ func (this *controllerStruct) Operate(numChannels uint32) {
 
 			}
 
+			server.Shutdown()
 		}
 
 		this.finalize()

@@ -1,6 +1,7 @@
 package webserver
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -85,8 +87,10 @@ type Config struct {
  * Data structure holding the web server's internal state.
  */
 type webServerStruct struct {
-	cgis   map[string]chan<- HttpRequest
-	config Config
+	cgis    map[string]chan<- HttpRequest
+	config  Config
+	mutex   sync.RWMutex
+	servers []*http.Server
 }
 
 /*
@@ -97,6 +101,7 @@ type WebServer interface {
 	GetCgis() []string
 	RemoveCgi(path string)
 	Run()
+	Shutdown()
 }
 
 /*
@@ -223,8 +228,10 @@ func (this *webServerStruct) cgiHandler(writer http.ResponseWriter, request *htt
 	/*
 	 * Interact with the CGI via channels to send request, fetch response.
 	 */
+	this.mutex.RLock()
 	cgis := this.cgis
 	cgi := cgis[path]
+	this.mutex.RUnlock()
 	cgi <- hrequest
 	response := <-responseChannel
 	this.setDefaultHeaders(writer)
@@ -307,7 +314,16 @@ func (this *webServerStruct) fileHandler(writer http.ResponseWriter, request *ht
 
 		webRoot := cfg.WebRoot
 		filePath := webRoot + path
-		fd, err := os.Open(filePath)
+		fd := (*os.File)(nil)
+		err := os.ErrNotExist
+
+		/*
+		 * Only serve files if webroot is set.
+		 */
+		if webRoot != "" {
+			fd, err = os.Open(filePath)
+		}
+
 		hdr := writer.Header()
 
 		/*
@@ -357,6 +373,7 @@ func (this *webServerStruct) redirect(writer http.ResponseWriter, request *http.
  */
 func (this *webServerStruct) RegisterCgi(path string) <-chan HttpRequest {
 	requests := make(chan HttpRequest)
+	this.mutex.Lock()
 	cgis := this.cgis
 
 	/*
@@ -368,6 +385,7 @@ func (this *webServerStruct) RegisterCgi(path string) <-chan HttpRequest {
 	}
 
 	cgis[path] = requests
+	this.mutex.Unlock()
 	return requests
 }
 
@@ -375,6 +393,7 @@ func (this *webServerStruct) RegisterCgi(path string) <-chan HttpRequest {
  * Returns a list of the URLs of all currently registered CGIs.
  */
 func (this *webServerStruct) GetCgis() []string {
+	this.mutex.RLock()
 	cgis := this.cgis
 	cgisNew := []string{}
 
@@ -385,6 +404,7 @@ func (this *webServerStruct) GetCgis() []string {
 		cgisNew = append(cgisNew, path)
 	}
 
+	this.mutex.RUnlock()
 	return cgisNew
 }
 
@@ -392,8 +412,10 @@ func (this *webServerStruct) GetCgis() []string {
  * Remove all CGIs currently registered with the web server.
  */
 func (this *webServerStruct) RemoveCgi(path string) {
+	this.mutex.Lock()
 	cgis := this.cgis
 	delete(cgis, path)
+	this.mutex.Unlock()
 }
 
 /*
@@ -402,154 +424,199 @@ func (this *webServerStruct) RemoveCgi(path string) {
  * listener.
  */
 func (this *webServerStruct) Run() {
-	httpMux := http.NewServeMux()
-	cfg := this.config
-	tlsDisabled := cfg.TLSDisabled
-	cgis := this.cgis
-	cgiHandler := this.cgiHandler
-	fileHandler := this.fileHandler
+	this.mutex.Lock()
+	servers := this.servers
+	numServers := len(servers)
 
 	/*
-	 * If TLS is disabled by configuration, handle requests via unencrypted
-	 * HTTP, otherwise instruct all HTTP clients to switch to TLS.
+	 * Can only run if we don't run already.
 	 */
-	if tlsDisabled {
+	if numServers == 0 {
+		httpMux := http.NewServeMux()
+		cfg := this.config
+		tlsDisabled := cfg.TLSDisabled
+		cgis := this.cgis
+		cgiHandler := this.cgiHandler
+		fileHandler := this.fileHandler
 
 		/*
-		 * Register all CGI paths to HTTP server.
+		 * If TLS is disabled by configuration, handle requests via unencrypted
+		 * HTTP, otherwise instruct all HTTP clients to switch to TLS.
 		 */
-		for path := range cgis {
-			httpMux.HandleFunc(path, cgiHandler)
+		if tlsDisabled {
+
+			/*
+			 * Register all CGI paths to HTTP server.
+			 */
+			for path := range cgis {
+				httpMux.HandleFunc(path, cgiHandler)
+			}
+
+			httpMux.HandleFunc("/", fileHandler)
+		} else {
+			redirectHandler := this.redirect
+			httpMux.HandleFunc("/", redirectHandler)
 		}
 
-		httpMux.HandleFunc("/", fileHandler)
-	} else {
-		redirectHandler := this.redirect
-		httpMux.HandleFunc("/", redirectHandler)
-	}
-
-	discard := io.Discard
-	logger := log.New(discard, "", log.LstdFlags)
-	httpPort := cfg.Port
-	httpAddr := fmt.Sprintf(":%s", httpPort)
-	timeouts := cfg.Timeouts
-	httpTimeouts := timeouts.HTTP
-	httpTimeoutHeaderSec := httpTimeouts.Header
-	httpTimeoutHeaderDur := time.Duration(httpTimeoutHeaderSec)
-	httpTimeoutHeader := httpTimeoutHeaderDur * time.Second
-	httpTimeoutReadSec := httpTimeouts.Read
-	httpTimeoutReadDur := time.Duration(httpTimeoutReadSec)
-	httpTimeoutRead := httpTimeoutReadDur * time.Second
-	httpTimeoutWriteSec := httpTimeouts.Write
-	httpTimeoutWriteDur := time.Duration(httpTimeoutWriteSec)
-	httpTimeoutWrite := httpTimeoutWriteDur * time.Second
-	httpTimeoutIdleSec := httpTimeouts.Idle
-	httpTimeoutIdleDur := time.Duration(httpTimeoutIdleSec)
-	httpTimeoutIdle := httpTimeoutIdleDur * time.Second
-
-	/*
-	 * The HTTP server.
-	 */
-	httpServer := http.Server{
-		Addr:              httpAddr,
-		ErrorLog:          logger,
-		Handler:           httpMux,
-		IdleTimeout:       httpTimeoutIdle,
-		ReadHeaderTimeout: httpTimeoutHeader,
-		ReadTimeout:       httpTimeoutRead,
-		WriteTimeout:      httpTimeoutWrite,
-	}
-
-	go httpServer.ListenAndServe()
-
-	/*
-	 * Only configure TLS server if TLS is not disabled by configuration.
-	 */
-	if !tlsDisabled {
-		tlsMux := http.NewServeMux()
+		discard := io.Discard
+		logger := log.New(discard, "", log.LstdFlags)
+		httpPort := cfg.Port
+		httpAddr := fmt.Sprintf(":%s", httpPort)
+		timeouts := cfg.Timeouts
+		httpTimeouts := timeouts.HTTP
+		httpTimeoutHeaderSec := httpTimeouts.Header
+		httpTimeoutHeaderDur := time.Duration(httpTimeoutHeaderSec)
+		httpTimeoutHeader := httpTimeoutHeaderDur * time.Second
+		httpTimeoutReadSec := httpTimeouts.Read
+		httpTimeoutReadDur := time.Duration(httpTimeoutReadSec)
+		httpTimeoutRead := httpTimeoutReadDur * time.Second
+		httpTimeoutWriteSec := httpTimeouts.Write
+		httpTimeoutWriteDur := time.Duration(httpTimeoutWriteSec)
+		httpTimeoutWrite := httpTimeoutWriteDur * time.Second
+		httpTimeoutIdleSec := httpTimeouts.Idle
+		httpTimeoutIdleDur := time.Duration(httpTimeoutIdleSec)
+		httpTimeoutIdle := httpTimeoutIdleDur * time.Second
 
 		/*
-		 * Register all CGI paths to TLS server.
+		 * The HTTP server.
 		 */
-		for path := range cgis {
-			tlsMux.HandleFunc(path, cgiHandler)
-		}
-
-		tlsMux.HandleFunc("/", fileHandler)
-		tlsPort := cfg.TLSPort
-		tlsAddr := fmt.Sprintf(":%s", tlsPort)
-
-		/*
-		 * TLS cipher suites to use.
-		 */
-		ciphersuites := []uint16{
-			tls.TLS_CHACHA20_POLY1305_SHA256,
-			tls.TLS_AES_256_GCM_SHA384,
-			tls.TLS_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		}
-
-		/*
-		 * Curves to use for elliptic curve cryptography.
-		 */
-		curves := []tls.CurveID{
-			tls.X25519,
-		}
-
-		/*
-		 * Use at least TLS 1.2 and Curve25519 (no NIST-Curves!).
-		 */
-		tlsConfig := tls.Config{
-			CipherSuites:             ciphersuites,
-			CurvePreferences:         curves,
-			MinVersion:               tls.VersionTLS12,
-			PreferServerCipherSuites: true,
-		}
-
-		tlsTimeouts := timeouts.TLS
-		tlsTimeoutHeaderSec := tlsTimeouts.Header
-		tlsTimeoutHeaderDur := time.Duration(tlsTimeoutHeaderSec)
-		tlsTimeoutHeader := tlsTimeoutHeaderDur * time.Second
-		tlsTimeoutReadSec := tlsTimeouts.Read
-		tlsTimeoutReadDur := time.Duration(tlsTimeoutReadSec)
-		tlsTimeoutRead := tlsTimeoutReadDur * time.Second
-		tlsTimeoutWriteSec := tlsTimeouts.Write
-		tlsTimeoutWriteDur := time.Duration(tlsTimeoutWriteSec)
-		tlsTimeoutWrite := tlsTimeoutWriteDur * time.Second
-		tlsTimeoutIdleSec := tlsTimeouts.Idle
-		tlsTimeoutIdleDur := time.Duration(tlsTimeoutIdleSec)
-		tlsTimeoutIdle := tlsTimeoutIdleDur * time.Second
-
-		/*
-		 * The TLS server.
-		 */
-		tlsServer := http.Server{
-			Addr:              tlsAddr,
+		httpServer := http.Server{
+			Addr:              httpAddr,
 			ErrorLog:          logger,
-			Handler:           tlsMux,
-			IdleTimeout:       tlsTimeoutIdle,
-			ReadHeaderTimeout: tlsTimeoutHeader,
-			ReadTimeout:       tlsTimeoutRead,
-			TLSConfig:         &tlsConfig,
-			WriteTimeout:      tlsTimeoutWrite,
+			Handler:           httpMux,
+			IdleTimeout:       httpTimeoutIdle,
+			ReadHeaderTimeout: httpTimeoutHeader,
+			ReadTimeout:       httpTimeoutRead,
+			WriteTimeout:      httpTimeoutWrite,
 		}
 
-		publicKey := cfg.TLSPublicKey
-		privateKey := cfg.TLSPrivateKey
-		go tlsServer.ListenAndServeTLS(publicKey, privateKey)
+		go httpServer.ListenAndServe()
+
+		/*
+		 * List of servers, potentially extended in case we enable TLS.
+		 */
+		servers := []*http.Server{
+			&httpServer,
+		}
+
+		/*
+		 * Only configure TLS server if TLS is not disabled by configuration.
+		 */
+		if !tlsDisabled {
+			tlsMux := http.NewServeMux()
+
+			/*
+			 * Register all CGI paths to TLS server.
+			 */
+			for path := range cgis {
+				tlsMux.HandleFunc(path, cgiHandler)
+			}
+
+			tlsMux.HandleFunc("/", fileHandler)
+			tlsPort := cfg.TLSPort
+			tlsAddr := fmt.Sprintf(":%s", tlsPort)
+
+			/*
+			 * TLS cipher suites to use.
+			 */
+			ciphersuites := []uint16{
+				tls.TLS_CHACHA20_POLY1305_SHA256,
+				tls.TLS_AES_256_GCM_SHA384,
+				tls.TLS_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
+				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+			}
+
+			/*
+			 * Curves to use for elliptic curve cryptography.
+			 */
+			curves := []tls.CurveID{
+				tls.X25519,
+			}
+
+			/*
+			 * Use at least TLS 1.2 and Curve25519 (no NIST-Curves!).
+			 */
+			tlsConfig := tls.Config{
+				CipherSuites:             ciphersuites,
+				CurvePreferences:         curves,
+				MinVersion:               tls.VersionTLS12,
+				PreferServerCipherSuites: true,
+			}
+
+			tlsTimeouts := timeouts.TLS
+			tlsTimeoutHeaderSec := tlsTimeouts.Header
+			tlsTimeoutHeaderDur := time.Duration(tlsTimeoutHeaderSec)
+			tlsTimeoutHeader := tlsTimeoutHeaderDur * time.Second
+			tlsTimeoutReadSec := tlsTimeouts.Read
+			tlsTimeoutReadDur := time.Duration(tlsTimeoutReadSec)
+			tlsTimeoutRead := tlsTimeoutReadDur * time.Second
+			tlsTimeoutWriteSec := tlsTimeouts.Write
+			tlsTimeoutWriteDur := time.Duration(tlsTimeoutWriteSec)
+			tlsTimeoutWrite := tlsTimeoutWriteDur * time.Second
+			tlsTimeoutIdleSec := tlsTimeouts.Idle
+			tlsTimeoutIdleDur := time.Duration(tlsTimeoutIdleSec)
+			tlsTimeoutIdle := tlsTimeoutIdleDur * time.Second
+
+			/*
+			 * The TLS server.
+			 */
+			tlsServer := http.Server{
+				Addr:              tlsAddr,
+				ErrorLog:          logger,
+				Handler:           tlsMux,
+				IdleTimeout:       tlsTimeoutIdle,
+				ReadHeaderTimeout: tlsTimeoutHeader,
+				ReadTimeout:       tlsTimeoutRead,
+				TLSConfig:         &tlsConfig,
+				WriteTimeout:      tlsTimeoutWrite,
+			}
+
+			publicKey := cfg.TLSPublicKey
+			privateKey := cfg.TLSPrivateKey
+			go tlsServer.ListenAndServeTLS(publicKey, privateKey)
+			servers = append(servers, &tlsServer)
+		}
+
+		this.servers = servers
 	}
 
+	this.mutex.Unlock()
+}
+
+/*
+ * Wait on web servers to finish processing all requests.
+ */
+func (this *webServerStruct) Shutdown() {
+	ctx := context.Background()
+	this.mutex.Lock()
+	servers := this.servers
+
+	/*
+	 * Iterate over all servers.
+	 */
+	for _, server := range servers {
+		server.Shutdown(ctx)
+	}
+
+	this.mutex.Unlock()
 }
 
 /*
  * Creates a new web server.
  */
 func CreateWebServer(cfg Config) WebServer {
-	server := webServerStruct{config: cfg}
+
+	/*
+	 * The web server.
+	 */
+	server := webServerStruct{
+		config: cfg,
+	}
+
 	return &server
 }
